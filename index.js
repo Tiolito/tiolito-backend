@@ -395,44 +395,73 @@ const formatGuatemalaWaPhone = (rawPhone) => {
   return digits.length === 8 ? `502${digits}` : digits;
 };
 
-async function sendWhatsAppOtp(rawPhone, messageText) {
+async function sendWhatsAppOtp(rawPhone, otpCode) {
   const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
   const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
-  const apiVersion = process.env.WHATSAPP_API_VERSION || 'v25.0';
+  const apiVersion = process.env.WHATSAPP_API_VERSION || 'v21.0';
+  const templateName = process.env.WHATSAPP_TEMPLATE_NAME || 'hello_world';
+  const templateLang = process.env.WHATSAPP_TEMPLATE_LANG || 'en_US';
   const toPhone = formatGuatemalaWaPhone(rawPhone);
 
   if (!phoneNumberId || !accessToken || !toPhone) {
-    console.warn('⚠️ WhatsApp API no configurada o teléfono inválido para envío automático.');
+    console.warn('⚠️ Faltan variables de WhatsApp o el número es inválido.');
     return { sent: false, reason: 'missing_config' };
   }
 
   const url = `https://graph.facebook.com/${apiVersion}/${phoneNumberId}/messages`;
 
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${accessToken}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      messaging_product: 'whatsapp',
-      to: toPhone,
-      type: 'text',
-      text: {
-        preview_url: false,
-        body: messageText
+  const templatePayload = {
+    name: templateName,
+    language: { code: templateLang }
+  };
+
+  // hello_world no lleva variables; cualquier otra plantilla (como tiolito_otp) recibe el código
+  if (templateName !== 'hello_world' && otpCode) {
+    const codeStr = String(otpCode).trim();
+    templatePayload.components = [
+      {
+        type: 'body',
+        parameters: [{ type: 'text', text: codeStr }]
+      },
+      {
+        type: 'button',
+        sub_type: 'url',
+        index: '0',
+        parameters: [{ type: 'text', text: codeStr }]
       }
-    })
-  });
-
-  const data = await response.json();
-
-  if (!response.ok) {
-    console.error('❌ Error de WhatsApp Cloud API:', JSON.stringify(data));
-    return { sent: false, error: data };
+    ];
   }
 
-  return { sent: true, data };
+  const payload = {
+    messaging_product: 'whatsapp',
+    to: toPhone,
+    type: 'template',
+    template: templatePayload
+  };
+
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${accessToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(payload)
+    });
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      console.error('❌ Error de WhatsApp Cloud API:', JSON.stringify(data));
+      return { sent: false, error: data };
+    }
+
+    console.log('✅ WhatsApp enviado:', JSON.stringify(data));
+    return { sent: true, data };
+  } catch (err) {
+    console.error('❌ Error de red llamando a Meta WhatsApp:', err);
+    return { sent: false, error: err.message };
+  }
 }
 
 // ==========================================
@@ -3331,8 +3360,7 @@ app.post('/api/register', async (req, res) => {
       );
     }
 
-    const waText = `Tu código de verificación para activar tu cuenta en Tiolito es: ${verificationCode}`;
-    const waResult = await sendWhatsAppOtp(normalizedPhone, waText);
+    const waResult = await sendWhatsAppOtp(normalizedPhone, verificationCode);
 
     return res.json({
       success: true,
@@ -3419,8 +3447,7 @@ app.post('/api/auth/forgot-password', async (req, res) => {
       [resetCode, userResult.rows[0].id]
     );
 
-    const waText = `Tu código para recuperar tu contraseña en Tiolito es: ${resetCode} (vigente por 15 minutos).`;
-    const waResult = await sendWhatsAppOtp(normalizedPhone, waText);
+    const waResult = await sendWhatsAppOtp(normalizedPhone, resetCode);
 
     return res.json({
       success: true,
