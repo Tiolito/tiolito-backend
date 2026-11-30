@@ -3318,6 +3318,8 @@ function generateOtpCode() {
 }
 
 // 1. REGISTRO CON ENVÍO DE CÓDIGO POR WHATSAPP
+const allowDevCodes = process.env.ALLOW_DEV_CODES === 'true';
+
 app.post('/api/register', async (req, res) => {
   const { phone_number, pin, full_name } = req.body;
   const normalizedPhone = normalizePhoneGT(phone_number);
@@ -3339,7 +3341,6 @@ app.post('/api/register', async (req, res) => {
         return res.status(400).json({ success: false, error: 'El número ya está registrado.' });
       }
 
-      // Si existía pero NO estaba verificado, actualizamos PIN, nombre y código
       const salt = await bcrypt.genSalt(10);
       const pin_hash = await bcrypt.hash(pin, salt);
 
