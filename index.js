@@ -2426,13 +2426,13 @@ app.post('/api/client/pay-merchant', verifyToken, async (req, res) => {
 });
 
 // ==========================================
-// 1. RETIRO EN PUNTO AGENTE (Enfocado en Comercios Pequeños Tier 1)
+// 1. RETIRO EN PUNTO AGENTE (Enfocado en Comercios Pequeños Tier 1: hasta Q500.00)
 // ==========================================
 app.post('/api/merchant/withdraw-agent', verifyToken, requireRole('MERCHANT', 'COMERCIO'), async (req, res) => {
     const merchantId = req.user.id;
     const { amount } = req.body;
 
-    const withdrawAmount = parseFloat(amount);
+    const withdrawAmount = round2(parseFloat(amount));
     if (isNaN(withdrawAmount) || withdrawAmount <= 0) {
         return res.status(400).json({ success: false, error: 'Monto de retiro inválido.' });
     }
@@ -2458,24 +2458,24 @@ app.post('/api/merchant/withdraw-agent', verifyToken, requireRole('MERCHANT', 'C
         // 🛑 Comercios Tier 2 (grandes) se canalizan a liquidación bancaria ACH
         if (merchantTier === 2) {
             await client.query('ROLLBACK');
-            return res.status(403).json({ 
-                success: false, 
-                error: 'Por el volumen de tu negocio, utiliza la opción de Liquidación Bancaria (ACH).' 
+            return res.status(403).json({
+                success: false,
+                error: 'Por el volumen de tu negocio, utiliza la opción de Liquidación Bancaria (ACH).'
             });
         }
 
-        // 🛡️ Límite por retiro individual en punto agente local
-        const MAX_RETIRO_AGENTE = 2500.00;
-        if (withdrawAmount > MAX_RETIRO_AGENTE) {
+        // 🛡️ Límite por retiro individual en punto agente para Tier 1: hasta Q500.00
+        const MAX_RETIRO_AGENTE_TIER1 = 500.00;
+        if (withdrawAmount > MAX_RETIRO_AGENTE_TIER1) {
             await client.query('ROLLBACK');
             return res.status(400).json({
                 success: false,
-                error: `El límite máximo para retiro en efectivo en Punto Agente es de Q${MAX_RETIRO_AGENTE.toFixed(2)} por transacción.`
+                error: `Los retiros en efectivo en Punto Agente para comercios Tier 1 son de hasta Q${MAX_RETIRO_AGENTE_TIER1.toFixed(2)}. Para montos mayores a Q${MAX_RETIRO_AGENTE_TIER1.toFixed(2)}, utiliza Transferencia Bancaria (ACH).`
             });
         }
 
         // Validar saldo disponible
-        const currentBalance = parseFloat(merchant.balance || 0);
+        const currentBalance = round2(parseFloat(merchant.balance || 0));
         if (currentBalance < withdrawAmount) {
             await client.query('ROLLBACK');
             return res.status(400).json({
@@ -2490,14 +2490,14 @@ app.post('/api/merchant/withdraw-agent', verifyToken, requireRole('MERCHANT', 'C
 
         // 3. Registrar el código de retiro en withdrawal_codes
         await client.query(
-            `INSERT INTO withdrawal_codes (code, client_id, amount, status, expires_at) 
+            `INSERT INTO withdrawal_codes (code, client_id, amount, status, expires_at)
              VALUES ($1, $2, $3, 'PENDING', $4)`,
             [withdrawalCode, merchantId, withdrawAmount, expiresAt]
         );
 
         // 🌟 4. REGISTRAR LA TRANSACCIÓN EN LA TABLA TRANSACTIONS PARA EL HISTORIAL
         await client.query(
-            `INSERT INTO transactions (client_id, amount, type, created_at) 
+            `INSERT INTO transactions (client_id, amount, type, created_at)
              VALUES ($1, $2, 'AGENT-WITHDRAWAL-PENDING', NOW())`,
             [merchantId, withdrawAmount]
         );
@@ -2514,7 +2514,7 @@ app.post('/api/merchant/withdraw-agent', verifyToken, requireRole('MERCHANT', 'C
     } catch (error) {
         await client.query('ROLLBACK');
         console.error('Error al generar retiro en agente:', error);
-        return res.status(500).json({ success: false, error: "Error interno al generar el codigo de retiro" });
+        return res.status(500).json({ success: false, error: 'Error interno al generar el codigo de retiro' });
     } finally {
         client.release();
     }
@@ -2522,7 +2522,7 @@ app.post('/api/merchant/withdraw-agent', verifyToken, requireRole('MERCHANT', 'C
 
 
 // ==========================================
-// 2. SOLICITUD DE TRANSFERENCIA BANCARIA (ACH) (Comercios Tier 1 y Tier 2)
+// 2. SOLICITUD DE TRANSFERENCIA BANCARIA (ACH) (Comercios Tier 1 desde Q500.00 y Tier 2)
 // ==========================================
 app.post('/api/merchant/withdraw-bank', verifyToken, requireRole('MERCHANT', 'COMERCIO'), async (req, res) => {
     const merchantId = req.user.id;
@@ -2555,13 +2555,13 @@ app.post('/api/merchant/withdraw-bank', verifyToken, requireRole('MERCHANT', 'CO
         const merchant = merchantRes.rows[0];
         const merchantTier = Number(merchant.tier || 1);
 
-        // Regla de negocio: Monto mínimo para ACH en Comercios Pequeños (Tier 1)
+        // Regla de negocio: Monto mínimo para ACH en Comercios Pequeños (Tier 1) es de Q500.00
         const MINIMO_ACH_SMALL = 500.00;
         if (merchantTier === 1 && withdrawAmount < MINIMO_ACH_SMALL) {
             await client.query('ROLLBACK');
             return res.status(400).json({
                 success: false,
-                error: `El monto mínimo para solicitar Transferencia Bancaria en Comercios Pequeños es de Q${MINIMO_ACH_SMALL.toFixed(2)}. Para montos menores, retira en efectivo en un Punto Agente.`
+                error: `El monto mínimo para solicitar Transferencia Bancaria en Comercios Tier 1 es de Q${MINIMO_ACH_SMALL.toFixed(2)}. Para montos menores, retira en efectivo en un Punto Agente.`
             });
         }
 
