@@ -3344,38 +3344,40 @@ app.post('/api/register', async (req, res) => {
     return res.status(400).json({ success: false, error: 'Teléfono y PIN son obligatorios.' });
   }
 
+  // Extrae solo dígitos y obtiene tanto la versión de 8 dígitos como la de 11 (502XXXXXXXX)
+  const digitsOnly = String(normalizedPhone).replace(/\D/g, '');
+  const localEight = digitsOnly.length === 11 && digitsOnly.startsWith('502')
+    ? digitsOnly.slice(3)
+    : digitsOnly;
+  const fullEleven = digitsOnly.length === 8 ? `502${digitsOnly}` : digitsOnly;
+
   try {
+    // 1. Buscar si YA existe cualquier cuenta con ese número (con o sin 502 / símbolos)
     const existing = await pool.query(
-      `SELECT id, is_verified FROM users WHERE phone_number = $1`,
-      [normalizedPhone]
+      `SELECT id, full_name, phone_number, is_verified
+       FROM users
+       WHERE regexp_replace(COALESCE(phone_number, ''), '\\D', '', 'g') IN ($1, $2)
+       LIMIT 1`,
+      [fullEleven, localEight]
     );
 
-    const verificationCode = generateOtpCode();
-
     if (existing.rowCount > 0) {
-      if (existing.rows[0].is_verified) {
-        return res.status(400).json({ success: false, error: 'El número ya está registrado.' });
-      }
-
-      const salt = await bcrypt.genSalt(10);
-      const pin_hash = await bcrypt.hash(pin, salt);
-
-      await pool.query(
-        `UPDATE users
-         SET pin_hash = $1, full_name = COALESCE($2, full_name), verification_code = $3
-         WHERE id = $4`,
-        [pin_hash, full_name || null, verificationCode, existing.rows[0].id]
-      );
-    } else {
-      const salt = await bcrypt.genSalt(10);
-      const pin_hash = await bcrypt.hash(pin, salt);
-
-      await pool.query(
-        `INSERT INTO users (phone_number, pin_hash, full_name, role, balance, is_verified, verification_code)
-         VALUES ($1, $2, $3, 'CLIENT', 0.00, FALSE, $4)`,
-        [normalizedPhone, pin_hash, full_name || 'Usuario', verificationCode]
-      );
+      return res.status(409).json({
+        success: false,
+        error: 'Este número de teléfono ya tiene una cuenta registrada en Tiolito.'
+      });
     }
+
+    // 2. Si no existe, crear la nueva cuenta y enviar OTP por WhatsApp
+    const verificationCode = generateOtpCode();
+    const salt = await bcrypt.genSalt(10);
+    const pin_hash = await bcrypt.hash(pin, salt);
+
+    await pool.query(
+      `INSERT INTO users (phone_number, pin_hash, full_name, role, balance, is_verified, verification_code)
+       VALUES ($1, $2, $3, 'CLIENT', 0.00, FALSE, $4)`,
+      [normalizedPhone, pin_hash, (full_name || 'Usuario').trim(), verificationCode]
+    );
 
     const waResult = await sendWhatsAppOtp(normalizedPhone, verificationCode);
 
@@ -3391,7 +3393,10 @@ app.post('/api/register', async (req, res) => {
   } catch (error) {
     console.error('ERROR EN EL REGISTRO:', error);
     if (error.code === '23505') {
-      return res.status(400).json({ success: false, error: 'El número ya está registrado.' });
+      return res.status(409).json({
+        success: false,
+        error: 'Este número de teléfono ya tiene una cuenta registrada en Tiolito.'
+      });
     }
     return res.status(500).json({ success: false, error: 'Error interno al registrar la cuenta.' });
   }
