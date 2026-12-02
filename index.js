@@ -1908,6 +1908,7 @@ app.post('/api/client/lookup-transaction', verifyToken, async (req, res) => {
                 t.id, 
                 t.amount, 
                 t.type,
+                COALESCE(UPPER(TRIM(t.status)), 'COMPLETED') AS status,
                 t.created_at,
                 t.client_id,
                 t.merchant_id,
@@ -1937,16 +1938,20 @@ app.post('/api/client/lookup-transaction', verifyToken, async (req, res) => {
         }
 
         const tx = result.rows[0];
-        let rawType = String(tx.type).toUpperCase();
+        const rawType = String(tx.type || '').toUpperCase();
+        const txStatus = String(tx.status || 'COMPLETED').toUpperCase();
+        const isRefund = rawType.includes('REFUND');
+        const isRefunded = !isRefund && txStatus === 'REFUNDED';
+
         let formatType = 'Transferencia P2P';
 
         if (rawType.includes('MERCHANT') || rawType.includes('COMERCIO')) {
             if (currentUserRole === 'CLIENT') {
-                formatType = 'Pago a Comercio';
+                formatType = isRefunded ? 'Pago a Comercio (Reembolsado)' : 'Pago a Comercio';
             } else {
-                formatType = 'Venta Recibida';
+                formatType = isRefunded ? 'Venta Recibida (Reembolsada)' : 'Venta Recibida';
             }
-        } else if (rawType.includes('REFUND')) {
+        } else if (isRefund) {
             formatType = 'Devolución / Reembolso';
         } else if (rawType.includes('IN') && !rawType.includes('TRANSFER')) {
             formatType = 'Depósito (Cash-In)';
@@ -1963,8 +1968,8 @@ app.post('/api/client/lookup-transaction', verifyToken, async (req, res) => {
         let finalReceiverPhone = 'N/A';
         let merchantNameFinal = tx.merchant_name || 'Comercio Local';
 
-        if (rawType.includes('MERCHANT') || rawType.includes('COMERCIO')) {
-            // Pagos a Comercio: El cliente pagador viene de client_user_name
+        if (rawType.includes('MERCHANT') || rawType.includes('COMERCIO') || isRefund) {
+            // Pagos a Comercio / Reembolsos: El cliente pagador viene de client_user_name
             finalClientName = tx.client_user_name || 'Cliente Tiolito';
             finalClientPhone = tx.client_phone || 'N/A';
             finalSenderName = finalClientName;
@@ -1980,11 +1985,14 @@ app.post('/api/client/lookup-transaction', verifyToken, async (req, res) => {
             finalReceiverPhone = tx.client_phone || 'N/A';
         }
 
-        res.json({
+        return res.json({
             success: true,
             transaction: {
                 transactionId: `TRX-${tx.id}`,
                 type: formatType,
+                status: txStatus,
+                isRefund: isRefund,
+                isRefunded: isRefunded,
                 agentName: tx.agent_name || 'Agente Autorizado',
                 clientName: finalClientName,
                 clientPhone: finalClientPhone,
@@ -2000,7 +2008,7 @@ app.post('/api/client/lookup-transaction', verifyToken, async (req, res) => {
 
     } catch (error) {
         console.error("Error al buscar transacción por código:", error);
-        res.status(500).json({ success: false, error: "Error al consultar la transacción" });
+        return res.status(500).json({ success: false, error: "Error al consultar la transacción" });
     }
 });
 
