@@ -2149,12 +2149,13 @@ app.get('/api/merchant/daily-report', verifyToken, async (req, res) => {
 app.get('/api/merchant/transactions', verifyToken, requireRole('MERCHANT', 'COMERCIO'), async (req, res) => {
     try {
         const merchantId = req.user.id;
-        
+
         const query = `
             SELECT 
                 t.id, 
                 t.amount, 
                 t.type,
+                COALESCE(UPPER(TRIM(t.status)), 'COMPLETED') AS status,
                 t.created_at, 
                 COALESCE(u.full_name, 'Cliente Tiolito') AS client_name,
                 COALESCE(u.phone_number, 'N/A') AS client_phone,
@@ -2176,14 +2177,14 @@ app.get('/api/merchant/transactions', verifyToken, requireRole('MERCHANT', 'COME
 
         const result = await pool.query(query, [merchantId]);
 
-        res.json({ 
+        return res.json({ 
             success: true, 
             transactions: result.rows 
         });
 
     } catch (error) {
         console.error("Error al cargar transacciones detalladas del comercio:", error);
-        res.status(500).json({ success: false, error: "Error interno al cargar las transacciones del comercio" });
+        return res.status(500).json({ success: false, error: "Error interno al cargar las transacciones del comercio" });
     }
 });
 
