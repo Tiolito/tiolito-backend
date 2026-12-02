@@ -692,133 +692,147 @@ app.get('/api/account/merchant-status', verifyToken, async (req, res) => {
 // 8. ENDPOINT: POST /api/merchant/refund (Devolución asumida por el comercio)
 // ==========================================
 app.post('/api/merchant/refund', verifyToken, requireRole('MERCHANT', 'COMERCIO'), async (req, res) => {
-    const { transaction_id } = req.body;
-    const merchantId = String(req.user.id);
+  const { transaction_id } = req.body;
+  const merchantId = String(req.user.id);
 
-    if (!transaction_id) {
-        return res.status(400).json({ success: false, error: "ID de transacción no proporcionado" });
+  if (!transaction_id) {
+    return res.status(400).json({ success: false, error: "ID de transacción no proporcionado" });
+  }
+
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    const cleanId = String(transaction_id).replace('TRX-', '').trim();
+
+    // 1. Buscar y bloquear la transacción original
+    const txResult = await client.query(
+      `SELECT * FROM transactions
+       WHERE id::text = $1
+         AND (agent_id::text = $2::text OR merchant_id::text = $2::text)
+       FOR UPDATE`,
+      [cleanId, merchantId]
+    );
+
+    if (txResult.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, error: "Transacción no encontrada o no autorizada" });
     }
 
-    const client = await pool.connect();
+    const transaction = txResult.rows[0];
 
+    if (transaction.status === 'REFUNDED') {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, error: "Esta transacción ya fue reembolsada" });
+    }
+
+    const refundAmount = round2(parseFloat(transaction.amount));
+    if (isNaN(refundAmount) || refundAmount <= 0) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, error: "Monto de transacción inválido para reembolso" });
+    }
+
+    const clientId = transaction.client_id ? String(transaction.client_id) : null;
+
+    // Bloquear cuentas involucradas en orden determinista para evitar deadlocks
+    const accountIds = clientId
+      ? [merchantId, clientId].sort((a, b) => a.localeCompare(b))
+      : [merchantId];
+
+    const lockedUsers = new Map();
+    for (const accId of accountIds) {
+      const uRes = await client.query(
+        'SELECT id, balance FROM users WHERE id::text = $1::text FOR UPDATE',
+        [accId]
+      );
+      if (uRes.rows.length > 0) {
+        lockedUsers.set(accId, uRes.rows[0]);
+      }
+    }
+
+    const merchantRow = lockedUsers.get(merchantId);
+    if (!merchantRow) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, error: "Comercio no encontrado" });
+    }
+
+    const merchantBalance = round2(parseFloat(merchantRow.balance || 0));
+    if (merchantBalance < refundAmount) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        success: false,
+        error: `Saldo insuficiente en comercio para cubrir la devolución de Q${refundAmount.toFixed(2)} (disponible: Q${merchantBalance.toFixed(2)}).`
+      });
+    }
+
+    // 2. Devolver el monto íntegro al cliente (en users y wallets)
+    if (clientId && lockedUsers.has(clientId)) {
+      await client.query(
+        'UPDATE users SET balance = ROUND((balance + $1)::numeric, 2) WHERE id::text = $2::text',
+        [refundAmount, clientId]
+      );
+      await client.query(
+        'UPDATE wallets SET balance = ROUND((balance + $1)::numeric, 2), updated_at = NOW() WHERE user_id::text = $2::text',
+        [refundAmount, clientId]
+      );
+    }
+
+    // 3. El comercio asume el monto íntegro de la devolución (la comisión ya cobrada no se toca)
+    await client.query(
+      'UPDATE users SET balance = ROUND((balance - $1)::numeric, 2) WHERE id::text = $2::text',
+      [refundAmount, merchantId]
+    );
+    await client.query(
+      'UPDATE wallets SET balance = ROUND((balance - $1)::numeric, 2), updated_at = NOW() WHERE user_id::text = $2::text',
+      [refundAmount, merchantId]
+    );
+
+    // 4. Conservar el historial de la venta original marcándola como reembolsada
+    await client.query(
+      `UPDATE transactions
+       SET status = 'REFUNDED'
+       WHERE id::text = $1::text`,
+      [cleanId]
+    );
+
+    // 5. Registrar la transacción de reembolso
+    const refundTx = await client.query(
+      `INSERT INTO transactions (agent_id, client_id, merchant_id, amount, type, status, created_at)
+       VALUES ($1, $2, $3, $4, 'REFUND', 'COMPLETED', NOW()) RETURNING id, created_at`,
+      [transaction.agent_id, clientId, transaction.merchant_id, refundAmount]
+    );
+
+    await client.query('COMMIT');
+
+    io.to('admin_room').emit('financial_overview_updated', {
+      updated_at: new Date()
+    });
+
+    if (clientId) {
+      io.to(`client_${clientId}`).emit('transaction_update', {
+        type: 'REFUND',
+        message: `Has recibido una devolución de Q${refundAmount.toFixed(2)}`,
+        amount: refundAmount
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: `Reembolso de Q${refundAmount.toFixed(2)} procesado con éxito (asumido por el comercio)`,
+      refund_transaction_id: refundTx.rows[0].id
+    });
+  } catch (error) {
     try {
-        await client.query('BEGIN');
-
-        const cleanId = String(transaction_id).replace('TRX-', '').trim();
-
-        // 1. Buscar y bloquear la transacción original
-        const txResult = await client.query(
-            `SELECT * FROM transactions 
-             WHERE id::text = $1 
-               AND (agent_id::text = $2::text OR merchant_id::text = $2::text)
-             FOR UPDATE`,
-            [cleanId, merchantId]
-        );
-
-        if (txResult.rows.length === 0) {
-            await client.query('ROLLBACK');
-            return res.status(404).json({ success: false, error: "Transacción no encontrada o no autorizada" });
-        }
-
-        const transaction = txResult.rows[0];
-        const refundAmount = round2(parseFloat(transaction.amount));
-        if (isNaN(refundAmount) || refundAmount <= 0) {
-            await client.query('ROLLBACK');
-            return res.status(400).json({ success: false, error: "Monto de transacción inválido para reembolso" });
-        }
-
-        const clientId = transaction.client_id ? String(transaction.client_id) : null;
-
-        // Bloquear cuentas involucradas en orden determinista para evitar deadlocks
-        const accountIds = clientId
-            ? [merchantId, clientId].sort((a, b) => a.localeCompare(b))
-            : [merchantId];
-
-        const lockedUsers = new Map();
-        for (const accId of accountIds) {
-            const uRes = await client.query(
-                'SELECT id, balance FROM users WHERE id::text = $1::text FOR UPDATE',
-                [accId]
-            );
-            if (uRes.rows.length > 0) {
-                lockedUsers.set(accId, uRes.rows[0]);
-            }
-        }
-
-        const merchantRow = lockedUsers.get(merchantId);
-        if (!merchantRow) {
-            await client.query('ROLLBACK');
-            return res.status(404).json({ success: false, error: "Comercio no encontrado" });
-        }
-
-        const merchantBalance = round2(parseFloat(merchantRow.balance || 0));
-        if (merchantBalance < refundAmount) {
-            await client.query('ROLLBACK');
-            return res.status(400).json({
-                success: false,
-                error: `Saldo insuficiente en comercio para cubrir la devolución de Q${refundAmount.toFixed(2)} (disponible: Q${merchantBalance.toFixed(2)}).`
-            });
-        }
-
-        // 2. Devolver el monto íntegro al cliente (si existe)
-        if (clientId && lockedUsers.has(clientId)) {
-            await client.query(
-                'UPDATE users SET balance = ROUND((balance + $1)::numeric, 2) WHERE id::text = $2::text',
-                [refundAmount, clientId]
-            );
-        }
-
-        // 3. El comercio asume el monto íntegro de la devolución (la comisión ya cobrada no se toca)
-        await client.query(
-            'UPDATE users SET balance = ROUND((balance - $1)::numeric, 2) WHERE id::text = $2::text',
-            [refundAmount, merchantId]
-        );
-        await client.query(
-            'UPDATE wallets SET balance = ROUND((balance - $1)::numeric, 2), updated_at = NOW() WHERE user_id::text = $2::text',
-            [refundAmount, merchantId]
-        );
-
-        // 4. Eliminar el registro original de la venta (o conservar si prefieres historial completo)
-        await client.query('DELETE FROM transactions WHERE id::text = $1::text', [cleanId]);
-
-        // 5. Registrar la transacción de reembolso
-        const refundTx = await client.query(
-            `INSERT INTO transactions (agent_id, client_id, merchant_id, amount, type, created_at)
-             VALUES ($1, $2, $3, $4, 'REFUND', NOW()) RETURNING id, created_at`,
-            [transaction.agent_id, clientId, transaction.merchant_id, refundAmount]
-        );
-
-        await client.query('COMMIT');
-
-        io.to('admin_room').emit('financial_overview_updated', {
-  updated_at: new Date()
-});
-
-        if (clientId) {
-            io.to(`client_${clientId}`).emit('transaction_update', {
-                type: 'REFUND',
-                message: `Has recibido una devolución de Q${refundAmount.toFixed(2)}`,
-                amount: refundAmount
-            });
-        }
-
-        return res.json({
-            success: true,
-            message: `Reembolso de Q${refundAmount.toFixed(2)} procesado con éxito (asumido por el comercio)`,
-            refund_transaction_id: refundTx.rows[0].id
-        });
-
-    } catch (error) {
-        try {
-            await client.query('ROLLBACK');
-        } catch (rollbackErr) {
-            console.error('Error en ROLLBACK (refund):', rollbackErr);
-        }
-        console.error("Error al procesar la devolución:", error);
-        return res.status(500).json({ success: false, error: "Error interno al procesar el reembolso." });
-    } finally {
-        client.release();
+      await client.query('ROLLBACK');
+    } catch (rollbackErr) {
+      console.error('Error en ROLLBACK (refund):', rollbackErr);
     }
+    console.error("Error al procesar la devolución:", error);
+    return res.status(500).json({ success: false, error: "Error interno al procesar el reembolso." });
+  } finally {
+    client.release();
+  }
 });
 
 // ==========================================
@@ -3387,26 +3401,47 @@ app.post('/api/register', async (req, res) => {
 app.post('/api/auth/verify-code', async (req, res) => {
   const { phone_number, code } = req.body;
 
+  if (!phone_number || !code) {
+    return res.status(400).json({
+      success: false,
+      error: 'Debes proporcionar el número de teléfono y el código de verificación.'
+    });
+  }
+
   try {
+    const cleanCode = String(code).trim();
+    const normalizedPhone = typeof normalizePhoneGT === 'function'
+      ? normalizePhoneGT(phone_number)
+      : String(phone_number).trim();
+
     const userRes = await pool.query(
-      'SELECT id, role, full_name FROM users WHERE phone_number = $1 AND verification_code = $2',
-      [phone_number, code]
+      `SELECT id, role, full_name
+       FROM users
+       WHERE (phone_number = $1 OR phone_number = $2)
+         AND verification_code = $3`,
+      [normalizedPhone, String(phone_number).trim(), cleanCode]
     );
 
     if (userRes.rows.length === 0) {
-      return res.status(400).json({ success: false, error: 'Código de verificación incorrecto o inválido.' });
+      return res.status(400).json({
+        success: false,
+        error: 'Código de verificación incorrecto o inválido.'
+      });
     }
 
     const user = userRes.rows[0];
-    const token = jwt.sign({ id: user.id, role: user.role, name: user.full_name }, JWT_SECRET, { expiresIn: '2h' });
+    const token = jwt.sign(
+      { id: user.id, role: user.role, name: user.full_name },
+      JWT_SECRET,
+      { expiresIn: '2h' }
+    );
 
-    // Marcar como verificado, limpiar código y establecer sesión activa
     await pool.query(
       'UPDATE users SET is_verified = TRUE, verification_code = NULL, active_token = $1 WHERE id = $2',
       [token, user.id]
     );
 
-    res.json({
+    return res.json({
       success: true,
       token,
       role: user.role,
@@ -3416,7 +3451,7 @@ app.post('/api/auth/verify-code', async (req, res) => {
     });
   } catch (error) {
     console.error("Error al verificar código:", error);
-    res.status(500).json({ success: false, error: 'Error interno del servidor.' });
+    return res.status(500).json({ success: false, error: 'Error interno del servidor.' });
   }
 });
 
