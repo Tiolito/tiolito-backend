@@ -398,9 +398,9 @@ const formatGuatemalaWaPhone = (rawPhone) => {
 async function sendWhatsAppOtp(rawPhone, otpCode) {
   const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
   const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
-  const apiVersion = process.env.WHATSAPP_API_VERSION || 'v21.0';
-  const templateName = process.env.WHATSAPP_TEMPLATE_NAME || 'hello_world';
-  const templateLang = process.env.WHATSAPP_TEMPLATE_LANG || 'en_US';
+  const apiVersion = process.env.WHATSAPP_API_VERSION || 'v25.0';
+  const templateName = process.env.WHATSAPP_TEMPLATE_NAME || 'tiolito_otp';
+  const templateLang = process.env.WHATSAPP_TEMPLATE_LANG || 'es_MX';
   const toPhone = formatGuatemalaWaPhone(rawPhone);
 
   if (!phoneNumberId || !accessToken || !toPhone) {
@@ -415,18 +415,11 @@ async function sendWhatsAppOtp(rawPhone, otpCode) {
     language: { code: templateLang }
   };
 
-  // hello_world no lleva variables; cualquier otra plantilla (como tiolito_otp) recibe el código
   if (templateName !== 'hello_world' && otpCode) {
     const codeStr = String(otpCode).trim();
     templatePayload.components = [
       {
         type: 'body',
-        parameters: [{ type: 'text', text: codeStr }]
-      },
-      {
-        type: 'button',
-        sub_type: 'url',
-        index: '0',
         parameters: [{ type: 'text', text: codeStr }]
       }
     ];
