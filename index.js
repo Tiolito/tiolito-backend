@@ -308,29 +308,38 @@ app.get('/api/wallets/:user_id', verifyToken, async (req, res) => {
 });
 
 // ==========================================
-// ENDPOINT: POST /api/login (Autenticación JWT)
+// 5. ENDPOINT: POST /api/login (Autenticación JWT)
 // ==========================================
 app.post('/api/login', async (req, res) => {
   const phone_number = req.body.phone_number || req.body.email;
   const inputPassword = req.body.pin || req.body.password;
 
+  if (!phone_number || !inputPassword) {
+    return res.status(400).json({ success: false, error: 'Teléfono y contraseña obligatorios.' });
+  }
+
   try {
+    const { localEight, fullEleven } = getPhoneVariants(phone_number);
+
     const userResult = await pool.query(
-      'SELECT id, full_name, role, tier, pin_hash FROM users WHERE phone_number = $1',
-      [phone_number]
+      `SELECT id, full_name, role, tier, pin_hash
+       FROM users
+       WHERE regexp_replace(COALESCE(phone_number, ''), '\\D', '', 'g') IN ($1, $2)
+       LIMIT 1`,
+      [fullEleven, localEight]
     );
 
     if (userResult.rows.length === 0) {
-      return res.status(404).json({ success: false, error: "Usuario no encontrado" });
+      return res.status(404).json({ success: false, error: 'Usuario no encontrado' });
     }
 
     const user = userResult.rows[0];
 
     // Validación estricta únicamente mediante bcrypt
-    const isValidPassword = await bcrypt.compare(inputPassword, user.pin_hash);
+    const isValidPassword = await bcrypt.compare(String(inputPassword), user.pin_hash);
 
     if (!isValidPassword) {
-      return res.status(401).json({ success: false, error: "Contraseña incorrecta" });
+      return res.status(401).json({ success: false, error: 'Contraseña incorrecta' });
     }
 
     const token = jwt.sign(
@@ -345,11 +354,17 @@ app.post('/api/login', async (req, res) => {
       [token, user.id]
     );
 
-    return res.json({ success: true, token, role: user.role, user_id: user.id, name: user.full_name, tier: user.tier });
-
+    return res.json({
+      success: true,
+      token,
+      role: user.role,
+      user_id: user.id,
+      name: user.full_name,
+      tier: user.tier
+    });
   } catch (error) {
-    console.error("ERROR EN EL LOGIN:", error);
-    return res.status(500).json({ success: false, error: "Error interno al iniciar sesión" });
+    console.error('ERROR EN EL LOGIN:', error);
+    return res.status(500).json({ success: false, error: 'Error interno al iniciar sesión' });
   }
 });
 
@@ -382,6 +397,20 @@ app.get('/api/transactions/:user_id', verifyToken, async (req, res) => {
         res.status(500).json({ success: false, error: "Error interno al consultar transacciones" });
     }
 });
+
+// Helper para obtener siempre la versión de 8 dígitos y la de 11 (502XXXXXXXX)
+const getPhoneVariants = (rawPhone) => {
+  const normalized = typeof normalizePhoneGT === 'function'
+    ? normalizePhoneGT(rawPhone)
+    : String(rawPhone || '').trim();
+  const digitsOnly = String(normalized || rawPhone || '').replace(/\D/g, '');
+  const localEight = digitsOnly.length === 11 && digitsOnly.startsWith('502')
+    ? digitsOnly.slice(3)
+    : digitsOnly;
+  const fullEleven = digitsOnly.length === 8 ? `502${digitsOnly}` : digitsOnly;
+
+  return { normalized: fullEleven || normalized, localEight, fullEleven };
+};
 
 // Función auxiliar para estandarizar teléfonos (solo dígitos)
 const normalizePhone = (phone) => String(phone || '').replace(/\D/g, '').trim();
@@ -3336,25 +3365,21 @@ function generateOtpCode() {
 // 1. REGISTRO CON ENVÍO DE CÓDIGO POR WHATSAPP
 const allowDevCodes = process.env.ALLOW_DEV_CODES === 'true';
 
+// ==========================================
+// 1. REGISTRO DE NUEVA CUENTA
+// ==========================================
 app.post('/api/register', async (req, res) => {
   const { phone_number, pin, full_name } = req.body;
-  const normalizedPhone = normalizePhoneGT(phone_number);
+  const { normalized, localEight, fullEleven } = getPhoneVariants(phone_number);
 
-  if (!normalizedPhone || !pin) {
+  if (!normalized || !pin) {
     return res.status(400).json({ success: false, error: 'Teléfono y PIN son obligatorios.' });
   }
-
-  // Extrae solo dígitos y obtiene tanto la versión de 8 dígitos como la de 11 (502XXXXXXXX)
-  const digitsOnly = String(normalizedPhone).replace(/\D/g, '');
-  const localEight = digitsOnly.length === 11 && digitsOnly.startsWith('502')
-    ? digitsOnly.slice(3)
-    : digitsOnly;
-  const fullEleven = digitsOnly.length === 8 ? `502${digitsOnly}` : digitsOnly;
 
   try {
     // 1. Buscar si YA existe cualquier cuenta con ese número (con o sin 502 / símbolos)
     const existing = await pool.query(
-      `SELECT id, full_name, phone_number, is_verified
+      `SELECT id
        FROM users
        WHERE regexp_replace(COALESCE(phone_number, ''), '\\D', '', 'g') IN ($1, $2)
        LIMIT 1`,
@@ -3368,18 +3393,18 @@ app.post('/api/register', async (req, res) => {
       });
     }
 
-    // 2. Si no existe, crear la nueva cuenta y enviar OTP por WhatsApp
+    // 2. Si no existe, crear la nueva cuenta con 502 y enviar OTP por WhatsApp
     const verificationCode = generateOtpCode();
     const salt = await bcrypt.genSalt(10);
-    const pin_hash = await bcrypt.hash(pin, salt);
+    const pin_hash = await bcrypt.hash(String(pin), salt);
 
     await pool.query(
       `INSERT INTO users (phone_number, pin_hash, full_name, role, balance, is_verified, verification_code)
        VALUES ($1, $2, $3, 'CLIENT', 0.00, FALSE, $4)`,
-      [normalizedPhone, pin_hash, (full_name || 'Usuario').trim(), verificationCode]
+      [normalized, pin_hash, (full_name || 'Usuario').trim(), verificationCode]
     );
 
-    const waResult = await sendWhatsAppOtp(normalizedPhone, verificationCode);
+    const waResult = await sendWhatsAppOtp(normalized, verificationCode);
 
     return res.json({
       success: true,
@@ -3417,16 +3442,15 @@ app.post('/api/auth/verify-code', async (req, res) => {
 
   try {
     const cleanCode = String(code).trim();
-    const normalizedPhone = typeof normalizePhoneGT === 'function'
-      ? normalizePhoneGT(phone_number)
-      : String(phone_number).trim();
+    const { localEight, fullEleven } = getPhoneVariants(phone_number);
 
     const userRes = await pool.query(
       `SELECT id, role, full_name
        FROM users
-       WHERE (phone_number = $1 OR phone_number = $2)
-         AND verification_code = $3`,
-      [normalizedPhone, String(phone_number).trim(), cleanCode]
+       WHERE regexp_replace(COALESCE(phone_number, ''), '\\D', '', 'g') IN ($1, $2)
+         AND verification_code = $3
+       LIMIT 1`,
+      [fullEleven, localEight, cleanCode]
     );
 
     if (userRes.rows.length === 0) {
@@ -3457,24 +3481,29 @@ app.post('/api/auth/verify-code', async (req, res) => {
       message: '¡Cuenta verificada con éxito!'
     });
   } catch (error) {
-    console.error("Error al verificar código:", error);
+    console.error('Error al verificar código:', error);
     return res.status(500).json({ success: false, error: 'Error interno del servidor.' });
   }
 });
 
-// 2. RECUPERACIÓN DE CONTRASEÑA POR WHATSAPP
+// ==========================================
+// 3. RECUPERACIÓN DE CONTRASEÑA POR WHATSAPP
+// ==========================================
 app.post('/api/auth/forgot-password', async (req, res) => {
   const { phone_number } = req.body;
-  const normalizedPhone = normalizePhoneGT(phone_number);
+  const { normalized, localEight, fullEleven } = getPhoneVariants(phone_number);
 
-  if (!normalizedPhone) {
+  if (!localEight) {
     return res.status(400).json({ success: false, error: 'El número de teléfono es obligatorio.' });
   }
 
   try {
     const userResult = await pool.query(
-      `SELECT id FROM users WHERE phone_number = $1`,
-      [normalizedPhone]
+      `SELECT id
+       FROM users
+       WHERE regexp_replace(COALESCE(phone_number, ''), '\\D', '', 'g') IN ($1, $2)
+       LIMIT 1`,
+      [fullEleven, localEight]
     );
 
     if (userResult.rowCount === 0) {
@@ -3490,7 +3519,7 @@ app.post('/api/auth/forgot-password', async (req, res) => {
       [resetCode, userResult.rows[0].id]
     );
 
-    const waResult = await sendWhatsAppOtp(normalizedPhone, resetCode);
+    const waResult = await sendWhatsAppOtp(normalized, resetCode);
 
     return res.json({
       success: true,
@@ -3510,35 +3539,45 @@ app.post('/api/auth/forgot-password', async (req, res) => {
 // 4. RESTABLECER CONTRASEÑA CON CÓDIGO
 // ==========================================
 app.post('/api/auth/reset-password', async (req, res) => {
-    const { phone_number, code, new_password } = req.body;
+  const { phone_number, code, new_password } = req.body;
 
-    if (!phone_number || !code || !new_password) {
-        return res.status(400).json({ success: false, error: 'Todos los campos son obligatorios.' });
+  if (!phone_number || !code || !new_password) {
+    return res.status(400).json({ success: false, error: 'Todos los campos son obligatorios.' });
+  }
+
+  try {
+    const cleanCode = String(code).trim();
+    const { localEight, fullEleven } = getPhoneVariants(phone_number);
+
+    const checkResult = await pool.query(
+      `SELECT id
+       FROM users
+       WHERE regexp_replace(COALESCE(phone_number, ''), '\\D', '', 'g') IN ($1, $2)
+         AND reset_code = $3
+         AND reset_expires > NOW()
+       LIMIT 1`,
+      [fullEleven, localEight, cleanCode]
+    );
+
+    if (checkResult.rowCount === 0) {
+      return res.status(400).json({ success: false, error: 'El código es inválido o ha expirado.' });
     }
 
-    try {
-        const checkResult = await pool.query(
-            `SELECT id FROM users WHERE phone_number = $1 AND reset_code = $2 AND reset_expires > NOW()`,
-            [phone_number, code]
-        );
+    const salt = await bcrypt.genSalt(10);
+    const hashedPassword = await bcrypt.hash(String(new_password), salt);
 
-        if (checkResult.rowCount === 0) {
-            return res.status(400).json({ success: false, error: 'El código es inválido o ha expirado.' });
-        }
+    await pool.query(
+      `UPDATE users
+       SET pin_hash = $1, reset_code = NULL, reset_expires = NULL, is_verified = TRUE
+       WHERE id = $2`,
+      [hashedPassword, checkResult.rows[0].id]
+    );
 
-        const salt = await bcrypt.genSalt(10);
-        const hashedPassword = await bcrypt.hash(new_password, salt);
-
-        await pool.query(
-            `UPDATE users SET pin_hash = $1, reset_code = NULL, reset_expires = NULL WHERE phone_number = $2`,
-            [hashedPassword, phone_number]
-        );
-
-        res.json({ success: true, message: 'Contraseña actualizada con éxito.' });
-    } catch (error) {
-        console.error('Error en reset-password:', error);
-        res.status(500).json({ success: false, error: 'Error al actualizar la contraseña.' });
-    }
+    return res.json({ success: true, message: 'Contraseña actualizada con éxito.' });
+  } catch (error) {
+    console.error('Error en reset-password:', error);
+    return res.status(500).json({ success: false, error: 'Error al actualizar la contraseña.' });
+  }
 });
 
 // ==========================================
